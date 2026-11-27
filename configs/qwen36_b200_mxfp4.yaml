@@ -1,0 +1,13 @@
+seeds: [42, 43, 44]
+base:
+  model: /models/Qwen3.6-35B-A3B
+  reasoning_data_dir: data/qwen36-moe-ablation
+  reasoning_arrow: data/gsm8k-test.arrow
+  train_samples: 128
+  seqlen: 2048
+  iters: 1000
+  compile_quantization: false
+  vsraq:
+    top_k: 8
+    lambda_router: 0.1
+    strict_router_discovery: true

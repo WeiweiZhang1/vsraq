@@ -1,0 +1,29 @@
+method: vsraq
+model:
+  name_or_path: nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16
+  trust_remote_code: true
+quantization:
+  scheme: NVFP4
+  format: auto_round
+run:
+  dataset: data/nvidia_reasoning_512.jsonl
+  nsamples: 512
+  seqlen: 1024
+  batch_size: 1
+  gradient_accumulate_steps: 8
+  iters: 1000
+  seed: 42
+  device_map: auto
+  low_gpu_mem_usage: true
+vsraq:
+  boundary_experts: 1
+  alpha: 0.3
+  gamma: 1.0
+  epsilon_weight: 0.001
+  rank_margin: 0.0
+  beta_rank: 0.01
+  beta_margin: 0.05
+  lambda_router: 0.1
+  router_patterns: [gate, router]
+output_dir: outputs/nemotron-3-nano-nvfp4-vsraq
+

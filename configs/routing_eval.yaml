@@ -1,0 +1,13 @@
+fp_model: nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16
+quant_model: outputs/nemotron-3-nano-nvfp4-vsraq
+dataset: nvidia/Nemotron-Post-Training-Dataset-v2
+split: train
+text_field: input
+samples: 512
+seqlen: 1024
+batch_size: 1
+device: auto
+input_device: cuda
+top_k: null
+output_dir: outputs/nemotron-routing
+

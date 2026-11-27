@@ -1,0 +1,30 @@
+method: vsraq
+model:
+  name_or_path: upstage/SOLAR-Open-100B
+  trust_remote_code: true
+quantization:
+  scheme: W4A16
+  format: auto_round
+run:
+  dataset: data/nvidia_reasoning_512.jsonl
+  nsamples: 512
+  seqlen: 2048
+  batch_size: 1
+  gradient_accumulate_steps: 8
+  iters: 1000
+  seed: 42
+  device_map: auto
+  low_gpu_mem_usage: true
+vsraq:
+  top_k: null
+  boundary_experts: 1
+  alpha: 0.3
+  gamma: 1.0
+  epsilon_weight: 0.001
+  rank_margin: 0.0
+  beta_rank: 0.01
+  beta_margin: 0.05
+  lambda_router: 0.01
+  router_patterns: [gate, router]
+output_dir: outputs/solar-open-100b-w4a16-vsraq
+

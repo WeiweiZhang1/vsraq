@@ -1,0 +1,63 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vsraq"
+version = "0.1.0"
+description = "Experimental implementation of Value-and-Structure Routing Alignment for Quantization"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+authors = [{name = "VSRAQ reproduction contributors"}]
+dependencies = [
+  "torch>=2.4",
+  "numpy>=1.26",
+  "PyYAML>=6.0",
+  "typer>=0.12",
+]
+
+[project.optional-dependencies]
+quantize = [
+  "auto-round @ git+https://github.com/intel/auto-round.git@d357f0d1c1b65a45e04199f0460a9bc8e8b0fc2a",
+  "transformers>=4.48,<6",
+  "datasets>=3,<5",
+  "accelerate>=1.0",
+]
+eval = ["lm-eval==0.4.11", "matplotlib>=3.8"]
+packed = [
+  "auto-round @ git+https://github.com/intel/auto-round.git@d357f0d1c1b65a45e04199f0460a9bc8e8b0fc2a",
+  "compressed-tensors>=0.15,<0.17",
+  "transformers>=5.12,<6",
+  "datasets>=3,<5",
+  "accelerate>=1.0",
+  "safetensors>=0.5",
+]
+dev = ["pytest>=8", "pytest-cov>=5", "ruff>=0.8"]
+all = [
+  "auto-round @ git+https://github.com/intel/auto-round.git@d357f0d1c1b65a45e04199f0460a9bc8e8b0fc2a",
+  "transformers>=4.48,<6",
+  "datasets>=3,<5",
+  "accelerate>=1.0",
+  "lm-eval==0.4.11",
+  "matplotlib>=3.8",
+  "pytest>=8",
+]
+
+[project.scripts]
+vsraq-calibration = "vsraq.cli:calibration_main"
+vsraq-quantize = "vsraq.cli:quantize_main"
+vsraq-evaluate = "vsraq.cli:evaluate_main"
+vsraq-routing-eval = "vsraq.cli:routing_eval_main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+markers = ["integration: tests requiring optional model dependencies"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"

@@ -1,0 +1,19 @@
+sources:
+  - name: nvidia/OpenCodeReasoning
+    revision: 20a1ca19c0d050fe9057fc08339d6b370ec1c67a
+    config: split_0
+    split: split_0
+    prompt_field: input
+    answer_field: output
+  - name: nvidia/OpenScienceReasoning-2
+    revision: 174b02c9cdf231f220765b2a1d5ece4550921894
+    config: default
+    split: train
+    prompt_field: input
+    answer_field: output
+  - name: nvidia/OpenMathReasoning
+    revision: d3d08664755704f422af97d43a7ff0ded4bd95df
+    config: default
+    split: cot
+    prompt_field: problem
+    answer_field: generated_solution
