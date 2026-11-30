@@ -1,4 +1,4 @@
-"""Held-out, text-only INT4 and W4A4 MXFP4 fake-quantization ablations."""
+"""Held-out, text-only W4A16, MXFP4, and NVFP4 fake-quantization ablations."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from .config import VSRAQConfig
-from .config_io import environment_manifest, read_config, write_json
+from .config_io import autoround_source, environment_manifest, read_config, write_json
 from .metrics import RoutingAgreement
 from .routers import RouterCapture, discover_routers
 
@@ -35,9 +35,17 @@ class BusyGPUError(RuntimeError):
 def quantization_scheme(config: dict[str, Any]) -> dict[str, Any]:
     scheme = config.get("scheme", "W4A16")
     if scheme == "W4A16":
+        if config.get("objective_backend") == "native" and config["group_size"] != 128:
+            raise ValueError("Native W4A16 requires group_size=128")
         return {"bits": 4, "group_size": config["group_size"], "sym": True, "act_bits": 16, "data_type": "int"}
+    if scheme == "NVFP4" and config["group_size"] == 16:
+        return {
+            "bits": 4, "group_size": 16, "sym": True, "data_type": "nv_fp",
+            "act_bits": 4, "act_data_type": "nv_fp4_with_static_gs", "act_group_size": 16,
+            "act_sym": True, "act_dynamic": True,
+        }
     if scheme != "MXFP4" or config["group_size"] != 32:
-        raise ValueError("Use W4A16 or MXFP4 with group_size=32")
+        raise ValueError("Use W4A16, MXFP4 with group_size=32, or NVFP4 with group_size=16")
     return {
         "bits": 4, "group_size": 32, "sym": True, "data_type": "mx_fp",
         "act_bits": 4, "act_data_type": "mx_fp", "act_group_size": 32, "act_sym": True, "act_dynamic": True,
@@ -59,12 +67,37 @@ def check_mxfp4_grid(values: torch.Tensor, shared_exponents: torch.Tensor) -> No
         raise RuntimeError("Values are not on the MXFP4 E2M1 codebook with E8M0 scales")
 
 
+def check_nvfp4_grid(values: torch.Tensor, scales: torch.Tensor, global_scale: torch.Tensor) -> None:
+    groups = values.detach().cpu().reshape(-1, 16)
+    scales = scales.detach().float().cpu().reshape(-1, 1)
+    global_scale = global_scale.detach().float().cpu()
+    if (
+        len(scales) != len(groups) or not groups.isfinite().all() or not scales.isfinite().all()
+        or global_scale.numel() != 1 or not global_scale.isfinite().all() or global_scale.item() <= 0
+        or (scales <= 0).any() or not torch.equal(scales, scales.to(torch.float8_e4m3fn).float())
+    ):
+        raise RuntimeError("Invalid NVFP4 group or global scale")
+    step = scales / global_scale
+    codebook = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+    expected = (step.unsqueeze(-1) * codebook).to(groups.dtype).float()
+    nearest = (groups.float().abs().unsqueeze(-1) - expected).abs().argmin(dim=-1)
+    chosen = expected.expand(-1, 16, -1).gather(-1, nearest.unsqueeze(-1)).squeeze(-1)
+    tolerance = torch.finfo(groups.dtype).eps + 4 * torch.finfo(torch.float32).eps
+    if not torch.allclose(groups.float().abs(), chosen, rtol=tolerance, atol=0):
+        raise RuntimeError("Values are not on the NVFP4 E2M1 grid")
+
+
 class ActivationAudit(AbstractContextManager):
     """Inspect real activation Q/DQ calls once per invoked linear layer."""
 
-    def __init__(self, model: torch.nn.Module, names: list[str]) -> None:
+    def __init__(self, model: torch.nn.Module, names: list[str], *, scheme: str = "MXFP4") -> None:
         from auto_round.wrapper import WrapperWALayer
 
+        if scheme not in ("MXFP4", "NVFP4"):
+            raise ValueError(f"No activation audit for {scheme}")
+        self.scheme = scheme
+        self.group_size = 16 if scheme == "NVFP4" else 32
+        kinds = ("nv_fp4_with_static_gs",) if scheme == "NVFP4" else ("mx_fp", "mx_fp4")
         self.layers = {}
         self.originals = {}
         self.observed: set[str] = set()
@@ -75,10 +108,10 @@ class ActivationAudit(AbstractContextManager):
                 raise TypeError(f"W4A4 evaluation is missing the activation wrapper for {name}")
             layer = wrapper.orig_layer
             if (
-                layer.act_bits != 4 or layer.act_group_size != 32 or not layer.act_dynamic
-                or layer.act_data_type not in ("mx_fp", "mx_fp4")
+                layer.act_bits != 4 or layer.act_group_size != self.group_size or not layer.act_dynamic
+                or layer.act_data_type not in kinds
             ):
-                raise RuntimeError(f"{name} does not have dynamic group-32 MXFP4 activations")
+                raise RuntimeError(f"{name} does not have the requested {scheme} activations")
             self.layers[name] = layer
             self.originals[name] = layer.act_quant_func
 
@@ -89,12 +122,22 @@ class ActivationAudit(AbstractContextManager):
             def audit(tensor, *args, _name=name, _original=original, **kwargs):
                 result = _original(tensor, *args, **kwargs)
                 quantized, exponents, _ = result
-                groups = min(4, quantized.numel() // 32)
+                groups = min(4, quantized.numel() // self.group_size)
                 if groups == 0:
                     raise RuntimeError(f"No complete activation groups observed in {_name}")
-                probe = quantized.detach().reshape(-1)[: groups * 32].cpu()
-                check_mxfp4_grid(probe, exponents.reshape(-1)[:groups])
-                if not torch.equal(probe, tensor.detach().reshape(-1)[: groups * 32].cpu()):
+                size = groups * self.group_size
+                probe = quantized.detach().reshape(-1)[:size].cpu()
+                scales = exponents.reshape(-1)[:groups]
+                if self.scheme == "NVFP4":
+                    from auto_round.data_type.nvfp import calculate_gparam
+
+                    tensor_max = kwargs.get("tensor_max")
+                    if tensor_max is None:
+                        raise RuntimeError(f"NVFP4 activation quantization lacks a calibrated global scale in {_name}")
+                    check_nvfp4_grid(probe, scales, calculate_gparam(tensor_max))
+                else:
+                    check_mxfp4_grid(probe, scales)
+                if not torch.equal(probe, tensor.detach().reshape(-1)[:size].cpu()):
                     self.changed.add(_name)
                 self.observed.add(_name)
                 self.layers[_name].act_quant_func = _original
@@ -111,7 +154,8 @@ class ActivationAudit(AbstractContextManager):
         if not self.observed or not self.changed:
             raise RuntimeError("W4A4 evaluation did not observe activation quantization changing any inputs")
         return {
-            "format": "MXFP4 E2M1/E8M0", "registered_layers": len(self.layers),
+            "format": "NVFP4 E2M1/E4M3" if self.scheme == "NVFP4" else "MXFP4 E2M1/E8M0",
+            "registered_layers": len(self.layers),
             "observed_layers": len(self.observed), "changed_layers": len(self.changed),
             "unobserved_layers": len(self.layers) - len(self.observed),
             "groups_checked_per_observed_layer": 4, "grid_check": "passed",
@@ -264,7 +308,7 @@ def weight_probe(module: torch.nn.Module) -> torch.Tensor:
 
 def check_fake_weights(
     model: torch.nn.Module, before: dict[str, torch.Tensor], group_size: int, bits: int,
-    *, mxfp4: bool = False,
+    *, mxfp4: bool = False, nvfp4: bool = False,
 ) -> dict[str, Any]:
     """Verify actual dequantized values, not just quantizer configuration flags."""
     changed = 0
@@ -273,11 +317,15 @@ def check_fake_weights(
         if not current.is_floating_point() or not torch.isfinite(current).all():
             raise RuntimeError(f"Invalid fake-quantized weights in {name}")
         changed += int(not torch.equal(current, original))
-        if mxfp4:
+        if mxfp4 or nvfp4:
             wrapper = model.get_submodule(name)
             layer = getattr(wrapper, "orig_layer", wrapper)
             rows = torch.linspace(0, layer.weight.shape[0] - 1, min(4, layer.weight.shape[0])).long()
-            check_mxfp4_grid(current, layer.scale.detach().cpu()[rows])
+            scales = layer.scale.detach().cpu()[rows]
+            if nvfp4:
+                check_nvfp4_grid(current, scales, layer.weight_global_scale)
+            else:
+                check_mxfp4_grid(current, scales)
         for row in current:
             for group in row.split(group_size):
                 if group.unique().numel() > 2**bits:
@@ -298,6 +346,7 @@ def run(config_path: str | Path, method: str, *, native_bf16_only: bool = False)
     if native_bf16_only and not cfg.get("native_bf16_cache"):
         raise ValueError("A native BF16 cache is required for a dedicated benchmark worker")
     scheme = quantization_scheme(cfg)
+    scheme_name = cfg.get("scheme", "W4A16")
     output = Path(cfg["output_dir"])
     result_path = output / method / "metrics.json"
     if result_path.exists() and not native_bf16_only:
@@ -315,8 +364,8 @@ def run(config_path: str | Path, method: str, *, native_bf16_only: bool = False)
     from datasets import Dataset
     from transformers import AutoModelForImageTextToText, AutoProcessor, AutoTokenizer
 
-    from .autoround import VSRAQAutoRoundConfig
     from .evaluate import cached_native_bf16, evaluate_live_model
+    from .objective import build_objective, validate_top_k
     from .reasoning_data import held_out_reasoning, load_prepared, prompt_hash
 
     torch.set_num_threads(int(cfg.get("cpu_threads", 8)))
@@ -389,14 +438,6 @@ def run(config_path: str | Path, method: str, *, native_bf16_only: bool = False)
     loss_cfg = VSRAQConfig.from_dict(cfg.get("vsraq"))
     if loss_cfg.top_k is None:
         raise ValueError("Set vsraq.top_k explicitly for this model")
-    algorithm = [RTNConfig(disable_opt_rtn=True)] if method == "rtn" else [
-        VSRAQAutoRoundConfig(
-            mode=method if method not in ("fp", "rtn") else "baseline",
-            vsraq=loss_cfg, iters=cfg["iters"], gradient_accumulate_steps=1,
-            enable_quanted_input=False,
-            progress_path=str(progress_path),
-        )
-    ]
     block_pattern = r".*layers\.(" + "|".join(str(int(index)) for index in cfg["blocks"]) + r")$"
     started = time.monotonic()
     model = AutoModelForImageTextToText.from_pretrained(
@@ -404,14 +445,18 @@ def run(config_path: str | Path, method: str, *, native_bf16_only: bool = False)
     )
     native_fp = method == "fp" and bool(native_cache)
     compile_quant = method != "fp" and cfg.get("compile_quantization", False)
+    validate_top_k(cfg, model)
     if native_fp:
         blocks = [name for name, _ in model.named_modules()
                   if name.startswith("model.language_model.layers.") and re.fullmatch(block_pattern, name)]
         quantized_names = []
     else:
+        algorithm = RTNConfig(disable_opt_rtn=True) if method == "rtn" else build_objective(
+            cfg, "baseline" if method == "fp" else method, progress_path=str(progress_path)
+        )
         calibration_loader = DataLoader([{"input_ids": row} for row in train], batch_size=1)
         runner = AutoRound(
-            model=model, tokenizer=tokenizer, processor=processor, scheme=scheme, alg_configs=algorithm,
+            model=model, tokenizer=tokenizer, processor=processor, scheme=scheme, alg_configs=[algorithm],
             iters=0 if method == "rtn" else cfg["iters"], disable_opt_rtn=True, disable_model_free=True,
             dataset=calibration_loader, nsamples=len(train), seqlen=cfg["seqlen"], batch_size=1,
             device_map=0, low_gpu_mem_usage=True, low_cpu_mem_usage=False,
@@ -446,7 +491,9 @@ def run(config_path: str | Path, method: str, *, native_bf16_only: bool = False)
         "blocks": blocks, "quantized_layers": quantized_names,
         "scope": "full-text-decoder" if full_text_model else "partial-text-decoder",
         "effective_scheme": scheme,
+        "autoround_source": autoround_source(),
         "native_bf16": native_fp,
+        "objective_backend": cfg.get("objective_backend", "legacy"),
         "compile_quantization": compile_quant,
         "compile_evaluation": method != "fp" and cfg.get("compile_evaluation", False),
         "full_text_model": full_text_model, "text_decoder_layers": layer_count,
@@ -461,6 +508,7 @@ def run(config_path: str | Path, method: str, *, native_bf16_only: bool = False)
         },
         "source_hashes": {name: sha256(Path(__file__).with_name(name)) for name in (
             "fake_quant_validation.py", "autoround.py", "losses.py", "metrics.py", "reasoning_data.py", "evaluate.py",
+            "objective.py",
         )},
     })
     torch.save({"train": train, "test": test, **({"wikitext": wiki} if wiki is not None else {})},
@@ -470,18 +518,21 @@ def run(config_path: str | Path, method: str, *, native_bf16_only: bool = False)
     if method != "fp":
         write_json(progress_path, {"phase": "quantizing", "updated_at": time.time()})
         model, _ = runner.quantize()
-        audit = check_fake_weights(model, probes, cfg["group_size"], 4, mxfp4=scheme["act_bits"] == 4)
+        audit = check_fake_weights(
+            model, probes, cfg["group_size"], 4, mxfp4=scheme_name == "MXFP4", nvfp4=scheme_name == "NVFP4"
+        )
         if cfg.get("save_weights", True):
             for block in blocks:
                 state = {name: tensor.detach().cpu() for name, tensor in model.get_submodule(block).state_dict().items()}
                 torch.save(state, output / method / f"{block}.pt")
     model.to("cuda:0")
     if method != "fp" and cfg.get("compile_evaluation", False):
-        if scheme["act_bits"] != 4:
+        if scheme_name != "MXFP4":
             raise ValueError("Compiled evaluation is implemented for MXFP4 activation quantization")
         compile_mxfp4_eval(model, quantized_names)
     with (
-        ActivationAudit(model, quantized_names) if method != "fp" and scheme["act_bits"] == 4 else nullcontext()
+        ActivationAudit(model, quantized_names, scheme=scheme_name)
+        if method != "fp" and scheme["act_bits"] == 4 else nullcontext()
     ) as activation_audit:
         metrics, cache = evaluate(
             model, test, loss_cfg.top_k, None if reference is None else reference["routers"],

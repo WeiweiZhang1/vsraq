@@ -131,7 +131,7 @@ must beat the controls. Eight short evaluation windows and three quantized block
 are sufficient for a wiring pilot, **not** for paper-scale accuracy claims or
 statistical significance.
 
-#### Local pilot result (2026-11-24)
+#### Local W4A16 INT4 pilot result (2026-11-24)
 
 Completed on physical GPU 0 (A100-SXM4-80GB), with GPU 7 excluded.
 All four quantized methods passed the sampled grid/change audit for all **2,326**
@@ -140,20 +140,12 @@ The environment was PyTorch 2.7.0+cu126, Transformers 5.12.0, and the locally
 installed AutoRound development build `0.13.0.dev823+gdae72212`, rather than a
 tagged release in the installation range above.
 
-| Method | Test PPL | Selected-block Jaccard | All-layer Jaccard |
-|---|---:|---:|---:|
-| BF16 reference | 13.23652 | 1.00000 | 1.00000 |
-| RTN | 13.37048 | 0.83851 | 0.85160 |
-| Reconstruction-only | 13.37965 | **0.87288** | **0.88554** |
-| TopK-MSE | **13.33604** | 0.86191 | 0.88415 |
-| VSRAQ | 13.34501 | 0.86402 | 0.88352 |
-
-Bold marks the best quantized result in each column. VSRAQ reduced PPL relative
-to reconstruction-only, but **did not improve routing agreement over that
-baseline**. TopK-MSE had slightly lower PPL than VSRAQ. This pilot validates the
-fake-quantization path and objective integration, not a consistent VSRAQ quality
-advantage. Full-model quantization, longer held-out evaluation, more calibration
-data/iterations, and multiple seeds are needed before drawing that conclusion.
+See the [complete INT4 results and paper comparison](docs/PAPER_NOTES.md#local-results-qwen36-w4a16-int4).
+VSRAQ slightly reduced perplexity relative to reconstruction-only AutoRound
+(13.37965 to 13.34501), but selected-block routing agreement declined (0.87288
+to 0.86402). TopK-MSE had the lowest quantized perplexity. This three-block,
+single-seed run validates the fake-quantization path, not a consistent quality
+advantage. The expanded and full-model INT4 stages did not run.
 Sampling is seeded, but the installed CUDA attention backward kernel warns of
 non-determinism; these results are not claimed to be bitwise reproducible.
 
@@ -262,6 +254,61 @@ The supplemental routing/PPL-only pilot uses the same seed-43 calibration,
 three blocks, 1,000 tuning iterations per block, and held-out evaluation
 windows. It omits ARC/MMLU, writes to a separate output directory, and does
 not count toward the main campaign's stage gate.
+
+## Native SignRound VSRAQ
+
+The experimental AutoRound feature adds router alignment to the stock
+SignRound loop. It supports Qwen3.5/3.6 MoE with symmetric group-128 `W4A16`
+INT4, dynamic group-32 `MXFP4`, or group-16 `NVFP4` with a calibrated
+activation global scale. The matched arms are `baseline` and `vsraq`. Only the
+second enables the router loss; both use the same calibration and tuning
+settings. Native tuning is eager and single-device, with batch size one,
+one block per group and no quantized-input propagation. Router weights stay
+unquantized at their loaded precision (Transformers may load the gate in FP32).
+
+On the validation machine, clone both branches and use the exact AutoRound
+commit in [the source pin](configs/native-autoround-revision.txt):
+
+```bash
+git clone -b mxfp4_exp https://github.com/WeiweiZhang1/vsraq.git
+git clone -b feature/vsraq-signround https://github.com/WeiweiZhang1/auto-round.git auto-round-vsraq
+git -C auto-round-vsraq checkout --detach "$(cat vsraq/configs/native-autoround-revision.txt)"
+python -m pip install -e ./auto-round-vsraq -e ./vsraq \
+  'transformers>=5.12,<6' 'compressed-tensors>=0.15,<0.17' \
+  'datasets>=3,<5' 'accelerate>=1.0' 'lm-eval==0.4.11'
+cd vsraq
+```
+
+Do not install this repo's `packed`, `quantize`, or `all` extra for this native
+setup: those extras pin the upstream AutoRound revision used by the legacy
+harness. Use a fresh environment if both recipes are needed.
+
+Prepare the local model and reasoning calibration inputs as described above.
+Edit their paths in [the packed recipe](configs/qwen36_native_packed.yaml).
+For a three-block export pair on one healthy visible device, repeat the
+following with `SCHEME=W4A16`, `MXFP4`, or `NVFP4`:
+
+```bash
+SCHEME=MXFP4
+for method in baseline vsraq; do
+  output="outputs/native-packed/$SCHEME/$method"
+  python -m vsraq.packed_mxfp4 export configs/qwen36_native_packed.yaml \
+    --seed 43 --scheme "$SCHEME" --method "$method" --blocks 0 19 39 \
+    --output "$output"
+  python -m vsraq.packed_mxfp4 verify "$output" --scheme "$SCHEME"
+done
+```
+
+The module name is retained for compatibility; `--scheme` selects the packed
+format. Omitting `--blocks` exports all eligible text blocks. To run fake
+quantization instead, copy a single-run fake config and set
+`objective_backend: native`, `compile_quantization: false`, `scheme`, and
+`group_size` (128, 32, or 16 respectively). Disable `compile_evaluation` for
+the matched recipe and choose a fresh `output_dir`. Generate `--method fp`
+first, then run `baseline` and `vsraq` with the same config using
+`python -m vsraq.fake_quant_validation`. Keep the prior legacy results separate.
+Packing verifies on-disk tensors, not the runtime's kernel or activation
+precision. For B200 W4A4 claims verify both dense and routed-expert dispatch.
 
 ## Packed W4A4 MXFP4 on B200
 
@@ -398,7 +445,8 @@ Nemotron-Post-Training-Dataset-v2 subsets and process 616,759 valid tokens.
 | Nemotron NVFP4 | VSRAQ | **10.70** | **70.92** | **70.18** |
 
 Do not label these as reproduced until the corresponding local artifacts and
-manifests exist.
+manifests exist. The [local Qwen INT4 pilot](docs/PAPER_NOTES.md#local-results-qwen36-w4a16-int4)
+is a separate experiment, not a Solar W4A16 reproduction.
 
 ## Reproducibility notes
 

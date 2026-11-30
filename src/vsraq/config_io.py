@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.metadata
 import json
 import os
 import platform
+import subprocess
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,7 +21,7 @@ def read_config(path: str | Path) -> dict[str, Any]:
     with Path(path).open(encoding="utf-8") as handle:
         data = yaml.safe_load(handle)
     if not isinstance(data, dict):
-        raise ValueError("configuration root must be a mapping")
+        raise ValueError("configuration root must be a mapping")  # noqa: TRY004
     return data
 
 
@@ -56,4 +58,23 @@ def environment_manifest() -> dict[str, Any]:
         "cuda_available": torch.cuda.is_available(),
         "gpu_count": torch.cuda.device_count(),
         "packages": packages,
+    }
+
+
+def autoround_source() -> dict[str, Any]:
+    import auto_round
+
+    root = Path(auto_round.__file__).resolve().parent
+    revision = None
+    if (root.parent / ".git").exists():
+        revision = subprocess.check_output(
+            ["git", "-C", str(root.parent), "rev-parse", "HEAD"], text=True
+        ).strip()
+    files = ("__init__.py", "wrapper.py", "algorithms/quantization/sign_round/config.py",
+             "algorithms/quantization/sign_round/quantizer.py", "algorithms/quantization/sign_round/vsraq.py")
+    return {
+        "revision": revision,
+        "module": str(root),
+        "sha256": {name: hashlib.sha256((root / name).read_bytes()).hexdigest()
+                   for name in files if (root / name).is_file()},
     }
